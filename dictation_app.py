@@ -1,7 +1,6 @@
 import os
 import io
 import re
-import time
 import base64
 import asyncio
 import docx
@@ -33,8 +32,38 @@ st.markdown("""
 
 st.title("📚 多語言默書小幫手 (中文 / English)")
 
-SAVED_DOC_PATH = "docs/current_dictation.docx"
-os.makedirs(os.path.dirname(SAVED_DOC_PATH), exist_ok=True)
+DOCS_DIR = "docs"
+os.makedirs(DOCS_DIR, exist_ok=True)
+
+SAVED_DOC_PATHS = {
+    "zh-cn": os.path.join(DOCS_DIR, "current_dictation_zh.docx"),
+    "en": os.path.join(DOCS_DIR, "current_dictation_en.docx"),
+}
+
+
+def detect_language_from_doc(doc) -> str:
+    """自動識別 Word 檔案主要為中文 ('zh-cn') 定英文 ('en')"""
+    all_text = "\n".join(p.text.strip() for p in doc.paragraphs if p.text.strip())
+    # 移除常見標題關鍵字，避免干擾判斷
+    cleaned = re.sub(
+        r'^(詞語|句子|段落|words?|sentences?|paragraphs?)\s*[:：]?\s*$',
+        '',
+        all_text,
+        flags=re.IGNORECASE | re.MULTILINE,
+    )
+    zh_chars = len(re.findall(r'[\u4e00-\u9fff]', cleaned))
+    en_letters = len(re.findall(r'[A-Za-z]', cleaned))
+
+    if en_letters == 0 and zh_chars == 0:
+        return "zh-cn"
+    # 英文字母明顯佔多數（例如大於中文字數，或中文字極少）時判為英文
+    if en_letters > zh_chars:
+        return "en"
+    return "zh-cn"
+
+
+def get_saved_doc_path(lang_key: str) -> str:
+    return SAVED_DOC_PATHS.get(lang_key, SAVED_DOC_PATHS["zh-cn"])
 
 
 def get_github_repo():
@@ -49,34 +78,37 @@ def get_github_repo():
     return None
 
 
-def overwrite_and_save_file(file_bytes: bytes, original_name: str):
-    """覆蓋儲存檔案（本地 + 若有設定 Secrets 則同步覆蓋至 GitHub）"""
-    with open(SAVED_DOC_PATH, "wb") as f:
+def overwrite_and_save_file(file_bytes: bytes, original_name: str, lang_key: str):
+    """按語言各自覆蓋儲存檔案（本地 + 若有設定 Secrets 則同步覆蓋至 GitHub）"""
+    target_path = get_saved_doc_path(lang_key)
+    lang_label = "中文" if lang_key == "zh-cn" else "英文"
+
+    with open(target_path, "wb") as f:
         f.write(file_bytes)
 
     repo = get_github_repo()
     if repo is not None:
         try:
-            commit_msg = f"Overwrite dictation file from upload: {original_name}"
+            commit_msg = f"Overwrite {lang_label} dictation file ({os.path.basename(target_path)}) from {original_name}"
             try:
-                contents = repo.get_contents(SAVED_DOC_PATH)
+                contents = repo.get_contents(target_path)
                 repo.update_file(
-                    path=SAVED_DOC_PATH,
+                    path=target_path,
                     message=commit_msg,
                     content=file_bytes,
                     sha=contents.sha,
                 )
             except Exception:
                 repo.create_file(
-                    path=SAVED_DOC_PATH,
+                    path=target_path,
                     message=commit_msg,
                     content=file_bytes,
                 )
-            return True, f"已覆蓋儲存並同步至 GitHub（{original_name}）"
+            return True, f"已覆蓋儲存【{lang_label}】並同步至 GitHub（{original_name}）"
         except Exception as e:
-            return False, f"已存至本地，但同步 GitHub 失敗：{e}"
+            return False, f"【{lang_label}】已存至本地，但同步 GitHub 失敗：{e}"
 
-    return True, f"已覆蓋儲存：{original_name}"
+    return True, f"已覆蓋儲存【{lang_label}】：{original_name}"
 
 
 # --------------------------------------------------
@@ -194,27 +226,69 @@ if "current_index" not in st.session_state:
     st.session_state.current_index = 0
 if "last_mode" not in st.session_state:
     st.session_state.last_mode = None
+if "last_lang_code" not in st.session_state:
+    st.session_state.last_lang_code = None
 if "play_full_sentence" not in st.session_state:
     st.session_state.play_full_sentence = False
 if "repeat_trigger" not in st.session_state:
     st.session_state.repeat_trigger = 0
-if "last_uploaded_token" not in st.session_state:
-    st.session_state.last_uploaded_token = None
+if "last_uploaded_tokens" not in st.session_state:
+    st.session_state.last_uploaded_tokens = {"zh-cn": None, "en": None}
+if "lang_select" not in st.session_state:
+    st.session_state.lang_select = "中文 (Chinese)"
+if "auto_detected_msg" not in st.session_state:
+    st.session_state.auto_detected_msg = None
 
 # --------------------------------------------------
-# 側邊欄：設定與檔案上傳
+# 先處理檔案上傳／自動識別語言，再渲染側邊欄控制項
 # --------------------------------------------------
 with st.sidebar:
     st.header("⚙️ 設定與檔案上傳")
-    uploaded_file = st.file_uploader("上傳 Word 檔案 (.docx)（不選則用已存檔）", type=["docx"])
+
+    # 預覽目前選中語言對應的上傳器，但先處理新上傳檔的自動語言偵測
+    current_selected_code = 'zh-cn' if "中文" in st.session_state.lang_select else 'en'
+    temp_uploader = st.file_uploader(
+        "上傳 Word 檔案 (.docx)（自動識別中/英文並各自存檔）",
+        type=["docx"],
+        key="main_docx_uploader",
+    )
+
+    if temp_uploader is not None:
+        raw_bytes = temp_uploader.getvalue()
+        upload_sig = f"{temp_uploader.name}_{len(raw_bytes)}"
+        if upload_sig != st.session_state.get("last_seen_upload_sig"):
+            st.session_state["last_seen_upload_sig"] = upload_sig
+            parsed_temp = docx.Document(io.BytesIO(raw_bytes))
+            detected_code = detect_language_from_doc(parsed_temp)
+            detected_label = "中文" if detected_code == "zh-cn" else "英文"
+
+            ok, msg = overwrite_and_save_file(raw_bytes, temp_uploader.name, detected_code)
+            st.session_state.last_uploaded_tokens[detected_code] = upload_sig
+            st.session_state.lang_select = "中文 (Chinese)" if detected_code == "zh-cn" else "英文 (English)"
+            st.session_state.current_index = 0
+            st.session_state.auto_detected_msg = (
+                f"🌐 已自動識別為【{detected_label}】｜{msg}" if ok else f"🌐 已自動識別為【{detected_label}】｜{msg}"
+            )
+
+    if st.session_state.auto_detected_msg:
+        st.success(st.session_state.auto_detected_msg)
+
+    lang = st.selectbox(
+        "默書語言 (Language，可手動覆蓋)：",
+        ["中文 (Chinese)", "英文 (English)"],
+        key="lang_select",
+    )
+    lang_code = 'zh-cn' if "中文" in lang else 'en'
+    lang_label = "中文" if lang_code == 'zh-cn' else "英文"
+
+    if lang_code != st.session_state.last_lang_code:
+        st.session_state.current_index = 0
+        st.session_state.last_lang_code = lang_code
 
     app_role = st.radio("選擇使用模式：", ["👨‍👩‍👧 家長模式 (顯示文字)", "✏️ 自習模式 (隱藏文字)"])
     is_student_mode = "自習模式" in app_role
 
     st.markdown("---")
-
-    lang = st.selectbox("選擇默書語言 (Language)：", ["中文 (Chinese)", "英文 (English)"])
-    lang_code = 'zh-cn' if "中文" in lang else 'en'
 
     # 預設英文口音為英式口音 (UK)
     accent = "英式口音 (UK)"
@@ -234,28 +308,12 @@ with st.sidebar:
 # 流程圖邏輯：Load Page -> upload ? -> overwrite + save / Use saved file -> Start
 # --------------------------------------------------
 active_doc_bytes = None
+current_saved_path = get_saved_doc_path(lang_code)
 
-if uploaded_file is not None:
-    # upload ? -> Yes: overwrite + save -> Start
-    file_bytes = uploaded_file.getvalue()
-    file_token = f"{uploaded_file.name}_{len(file_bytes)}"
-
-    if st.session_state.last_uploaded_token != file_token:
-        ok, msg = overwrite_and_save_file(file_bytes, uploaded_file.name)
-        st.session_state.last_uploaded_token = file_token
-        st.session_state.current_index = 0
-        if ok:
-            st.sidebar.success(msg)
-        else:
-            st.sidebar.warning(msg)
-
-    active_doc_bytes = file_bytes
-else:
-    # upload ? -> No: Use saved file -> Yes (Start) / No file (回 upload ?)
-    if os.path.exists(SAVED_DOC_PATH) and os.path.getsize(SAVED_DOC_PATH) > 0:
-        with open(SAVED_DOC_PATH, "rb") as f:
-            active_doc_bytes = f.read()
-        st.sidebar.caption("📂 使用已存默書檔案")
+if os.path.exists(current_saved_path) and os.path.getsize(current_saved_path) > 0:
+    with open(current_saved_path, "rb") as f:
+        active_doc_bytes = f.read()
+    st.sidebar.caption(f"📂 使用已存【{lang_label}】檔案（`{os.path.basename(current_saved_path)}`）")
 
 
 # --------------------------------------------------
@@ -590,4 +648,4 @@ if st.session_state.flattened_items:
                     st.session_state.play_full_sentence = False
                     st.rerun()
 else:
-    st.info("👈 目前未有已存檔案，請在左側邊欄上傳 Word (.docx) 檔案。")
+    st.info(f"👈 目前未有已存【{lang_label}】檔案，請在左側邊欄上傳 Word (.docx) 檔案。")
