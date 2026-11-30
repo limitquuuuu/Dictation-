@@ -1,12 +1,19 @@
-import streamlit as st
-import docx
+import os
+import io
 import re
-import jieba
 import time
 import base64
 import asyncio
+import docx
+import jieba
 import edge_tts
+import streamlit as st
 import streamlit.components.v1 as components
+
+try:
+    from github import Github
+except ImportError:
+    Github = None
 
 # 頁面配置
 st.set_page_config(page_title="多語言默書小幫手", layout="wide")
@@ -26,6 +33,52 @@ st.markdown("""
 
 st.title("📚 多語言默書小幫手 (中文 / English)")
 
+SAVED_DOC_PATH = "docs/current_dictation.docx"
+os.makedirs(os.path.dirname(SAVED_DOC_PATH), exist_ok=True)
+
+
+def get_github_repo():
+    if Github is None:
+        return None
+    try:
+        if "GITHUB_TOKEN" in st.secrets and "GITHUB_REPO" in st.secrets:
+            g = Github(st.secrets["GITHUB_TOKEN"])
+            return g.get_repo(st.secrets["GITHUB_REPO"])
+    except Exception:
+        return None
+    return None
+
+
+def overwrite_and_save_file(file_bytes: bytes, original_name: str):
+    """覆蓋儲存檔案（本地 + 若有設定 Secrets 則同步覆蓋至 GitHub）"""
+    with open(SAVED_DOC_PATH, "wb") as f:
+        f.write(file_bytes)
+
+    repo = get_github_repo()
+    if repo is not None:
+        try:
+            commit_msg = f"Overwrite dictation file from upload: {original_name}"
+            try:
+                contents = repo.get_contents(SAVED_DOC_PATH)
+                repo.update_file(
+                    path=SAVED_DOC_PATH,
+                    message=commit_msg,
+                    content=file_bytes,
+                    sha=contents.sha,
+                )
+            except Exception:
+                repo.create_file(
+                    path=SAVED_DOC_PATH,
+                    message=commit_msg,
+                    content=file_bytes,
+                )
+            return True, f"已覆蓋儲存並同步至 GitHub（{original_name}）"
+        except Exception as e:
+            return False, f"已存至本地，但同步 GitHub 失敗：{e}"
+
+    return True, f"已覆蓋儲存：{original_name}"
+
+
 # --------------------------------------------------
 # 1. 數字轉中文口語 / 英文序數文字
 # --------------------------------------------------
@@ -44,6 +97,7 @@ def num_to_chinese(n):
     else:
         return str(n)
 
+
 def num_to_english_ordinal(n):
     ordinals = {
         1: "First", 2: "Second", 3: "Third", 4: "Fourth", 5: "Fifth",
@@ -53,6 +107,7 @@ def num_to_english_ordinal(n):
         19: "Nineteenth", 20: "Twentieth"
     }
     return ordinals.get(n, f"Number {n}")
+
 
 # --------------------------------------------------
 # 2. 標點符號轉讀音函數
@@ -92,17 +147,19 @@ def pronounce_punctuation(text, is_english=False):
             (r'……', '，省略号，'),
             (r'—', '，破折号，')
         ]
-    
+
     spoken_text = text
     for pattern, repr_str in replacements:
         spoken_text = re.sub(pattern, repr_str, spoken_text)
     return spoken_text
+
 
 def add_natural_pauses(text, is_english=False):
     if is_english:
         return re.sub(r'([.,!?;:])', r'\1 ', text)
     else:
         return re.sub(r'([。！？；：])', r'\1，', text)
+
 
 # --------------------------------------------------
 # 微軟 Edge TTS 非同步生成函數（帶快取）
@@ -115,6 +172,7 @@ async def _generate_edge_tts_bytes(text, voice, rate_str):
             mp3_data += chunk["data"]
     return mp3_data
 
+
 @st.cache_data(show_spinner=False)
 def get_edge_tts_b64(text, voice, rate_str):
     try:
@@ -123,8 +181,9 @@ def get_edge_tts_b64(text, voice, rate_str):
         mp3_bytes = loop.run_until_complete(_generate_edge_tts_bytes(text, voice, rate_str))
         loop.close()
         return base64.b64encode(mp3_bytes).decode('utf-8')
-    except Exception as e:
+    except Exception:
         return None
+
 
 # 初始化 Session State 變數
 if "flattened_items" not in st.session_state:
@@ -139,53 +198,82 @@ if "play_full_sentence" not in st.session_state:
     st.session_state.play_full_sentence = False
 if "repeat_trigger" not in st.session_state:
     st.session_state.repeat_trigger = 0
+if "last_uploaded_token" not in st.session_state:
+    st.session_state.last_uploaded_token = None
 
 # --------------------------------------------------
 # 側邊欄：設定與檔案上傳
 # --------------------------------------------------
 with st.sidebar:
     st.header("⚙️ 設定與檔案上傳")
-    uploaded_file = st.file_uploader("上傳 Word 檔案 (.docx)", type=["docx"])
-    
+    uploaded_file = st.file_uploader("上傳 Word 檔案 (.docx)（不選則用已存檔）", type=["docx"])
+
     app_role = st.radio("選擇使用模式：", ["👨‍👩‍👧 家長模式 (顯示文字)", "✏️ 自習模式 (隱藏文字)"])
     is_student_mode = "自習模式" in app_role
-    
+
     st.markdown("---")
-    
+
     lang = st.selectbox("選擇默書語言 (Language)：", ["中文 (Chinese)", "英文 (English)"])
     lang_code = 'zh-cn' if "中文" in lang else 'en'
-    
-    # 🎯 預設英文口容為英式口音 (UK)
+
+    # 預設英文口音為英式口音 (UK)
     accent = "英式口音 (UK)"
     if "英文" in lang:
         accent = st.selectbox("選擇英文口音 (Accent)：", ["英式口音 (UK)", "美式口音 (US)", "澳洲口音 (AU)"])
-    
+
     mode = st.radio("選擇默書內容：", ["全部", "詞語", "句子", "段落"])
-    
+
     if mode != st.session_state.last_mode:
         st.session_state.current_index = 0
         st.session_state.last_mode = mode
-    
+
     custom_speed = st.slider("調整發音語速 (Speed)", min_value=0.5, max_value=1.5, value=0.9, step=0.05)
-    
     read_punctuation = st.checkbox("🔊 朗讀標點符號 (句子/段落)", value=True)
 
 # --------------------------------------------------
-# 核心演算法：分組
+# 流程圖邏輯：Load Page -> upload ? -> overwrite + save / Use saved file -> Start
+# --------------------------------------------------
+active_doc_bytes = None
+
+if uploaded_file is not None:
+    # upload ? -> Yes: overwrite + save -> Start
+    file_bytes = uploaded_file.getvalue()
+    file_token = f"{uploaded_file.name}_{len(file_bytes)}"
+
+    if st.session_state.last_uploaded_token != file_token:
+        ok, msg = overwrite_and_save_file(file_bytes, uploaded_file.name)
+        st.session_state.last_uploaded_token = file_token
+        st.session_state.current_index = 0
+        if ok:
+            st.sidebar.success(msg)
+        else:
+            st.sidebar.warning(msg)
+
+    active_doc_bytes = file_bytes
+else:
+    # upload ? -> No: Use saved file -> Yes (Start) / No file (回 upload ?)
+    if os.path.exists(SAVED_DOC_PATH) and os.path.getsize(SAVED_DOC_PATH) > 0:
+        with open(SAVED_DOC_PATH, "rb") as f:
+            active_doc_bytes = f.read()
+        st.sidebar.caption("📂 使用已存默書檔案")
+
+
+# --------------------------------------------------
+# 核心演算法：分組與解析
 # --------------------------------------------------
 def split_into_chunks(text, is_english=False):
     clean_text = text.strip()
     if not clean_text:
         return []
-    
+
     if is_english:
         raw_clauses = re.split(r'([.,!?;])', clean_text)
         clauses = []
-        for i in range(0, len(raw_clauses)-1, 2):
-            clauses.append(raw_clauses[i] + raw_clauses[i+1])
+        for i in range(0, len(raw_clauses) - 1, 2):
+            clauses.append(raw_clauses[i] + raw_clauses[i + 1])
         if len(raw_clauses) % 2 != 0 and raw_clauses[-1].strip():
             clauses.append(raw_clauses[-1])
-            
+
         chunks = []
         for clause in clauses:
             words = clause.strip().split()
@@ -206,8 +294,8 @@ def split_into_chunks(text, is_english=False):
 
     sub_clauses = re.split(r'([。！？；;,，])', clean_text)
     combined_clauses = []
-    for i in range(0, len(sub_clauses)-1, 2):
-        combined_clauses.append(sub_clauses[i] + sub_clauses[i+1])
+    for i in range(0, len(sub_clauses) - 1, 2):
+        combined_clauses.append(sub_clauses[i] + sub_clauses[i + 1])
     if len(sub_clauses) % 2 != 0 and sub_clauses[-1].strip():
         combined_clauses.append(sub_clauses[-1])
 
@@ -216,7 +304,7 @@ def split_into_chunks(text, is_english=False):
         clause = clause.strip()
         if not clause:
             continue
-            
+
         words = list(jieba.cut(clause))
         current_chunk = ""
         for word in words:
@@ -225,7 +313,7 @@ def split_into_chunks(text, is_english=False):
             if clean_len >= 4:
                 final_chunks.append(current_chunk.strip())
                 current_chunk = ""
-                
+
         if current_chunk.strip():
             clean_rem_len = len(re.sub(r'[^\u4e00-\u9fa5a-zA-Z0-9]', '', current_chunk))
             if final_chunks and clean_rem_len <= 2:
@@ -235,17 +323,18 @@ def split_into_chunks(text, is_english=False):
 
     return final_chunks
 
+
 def parse_docx_content(doc, selected_mode, is_english=False):
     words_text = ""
     sentences_text = []
     paragraphs_text = []
     current_section = None
-    
+
     for p in doc.paragraphs:
         text = p.text.strip()
         if not text:
             continue
-            
+
         if text.lower().startswith("詞語") or text.lower().startswith("words"):
             current_section = "詞語"
             continue
@@ -255,7 +344,7 @@ def parse_docx_content(doc, selected_mode, is_english=False):
         elif text.lower().startswith("段落") or text.lower().startswith("paragraphs"):
             current_section = "段落"
             continue
-            
+
         if current_section == "詞語":
             words_text += " " + text
         elif current_section == "句子":
@@ -269,7 +358,7 @@ def parse_docx_content(doc, selected_mode, is_english=False):
     if selected_mode in ["全部", "詞語"]:
         split_pattern = r'[\s,，、\n\r]+' if not is_english else r'[,，\n\r]+'
         words = re.split(split_pattern, words_text.strip())
-        
+
         valid_word_count = 0
         for w in words:
             clean_w = w.strip()
@@ -279,9 +368,9 @@ def parse_docx_content(doc, selected_mode, is_english=False):
                 start_flat_idx = len(flattened_list)
                 unique_list.append({"full": clean_w, "type": "詞語", "start_flat_idx": start_flat_idx, "item_no": valid_word_count})
                 flattened_list.append({
-                    "spoken": clean_w, 
-                    "full": clean_w, 
-                    "type": "詞語", 
+                    "spoken": clean_w,
+                    "full": clean_w,
+                    "type": "詞語",
                     "item_no": valid_word_count,
                     "parent_idx": item_idx,
                     "chunk_idx": 1,
@@ -296,13 +385,13 @@ def parse_docx_content(doc, selected_mode, is_english=False):
             start_flat_idx = len(flattened_list)
             sentence_no = s_i + 1
             unique_list.append({"full": sent, "type": "句子", "start_flat_idx": start_flat_idx, "item_no": sentence_no})
-            
+
             chunk_indices = [start_flat_idx + i for i in range(len(chunks))]
             for c_i, chunk in enumerate(chunks):
                 flattened_list.append({
-                    "spoken": chunk, 
-                    "full": sent, 
-                    "type": "句子", 
+                    "spoken": chunk,
+                    "full": sent,
+                    "type": "句子",
                     "item_no": sentence_no,
                     "parent_idx": item_idx,
                     "chunk_idx": c_i + 1,
@@ -317,13 +406,13 @@ def parse_docx_content(doc, selected_mode, is_english=False):
             start_flat_idx = len(flattened_list)
             para_no = p_i + 1
             unique_list.append({"full": para, "type": "段落", "start_flat_idx": start_flat_idx, "item_no": para_no})
-            
+
             chunk_indices = [start_flat_idx + i for i in range(len(chunks))]
             for c_i, chunk in enumerate(chunks):
                 flattened_list.append({
-                    "spoken": chunk, 
-                    "full": para, 
-                    "type": "段落", 
+                    "spoken": chunk,
+                    "full": para,
+                    "type": "段落",
                     "item_no": para_no,
                     "parent_idx": item_idx,
                     "chunk_idx": c_i + 1,
@@ -333,17 +422,25 @@ def parse_docx_content(doc, selected_mode, is_english=False):
 
     return unique_list, flattened_list
 
-if uploaded_file is not None:
-    doc = docx.Document(uploaded_file)
+
+if active_doc_bytes is not None:
+    doc = docx.Document(io.BytesIO(active_doc_bytes))
     is_eng = (lang_code == 'en')
     st.session_state.unique_items, st.session_state.flattened_items = parse_docx_content(doc, mode, is_eng)
+else:
+    st.session_state.unique_items = []
+    st.session_state.flattened_items = []
 
+
+# --------------------------------------------------
+# Start 階段：默書播放介面
+# --------------------------------------------------
 if st.session_state.flattened_items:
     total_count = len(st.session_state.flattened_items)
 
     if st.session_state.current_index >= total_count:
         st.session_state.current_index = 0
-        
+
     current_item = st.session_state.flattened_items[st.session_state.current_index]
     spoken_chunk = current_item["spoken"]
     full_text = current_item["full"]
@@ -383,20 +480,19 @@ if st.session_state.flattened_items:
         final_spoken_body = pronounce_punctuation(target_text, is_eng)
     else:
         final_spoken_body = add_natural_pauses(target_text, is_eng)
-    
-    full_speech_text = f"{prefix_speech}{final_spoken_body}".strip()
 
+    full_speech_text = f"{prefix_speech}{final_spoken_body}".strip()
     display_type_name = eng_type_map.get(item_type, item_type) if is_eng else item_type
-    
+
     if is_student_mode:
         st.subheader("🎧 自習聽寫中...")
         st.info(f"📌 當前正在默寫：**第 {item_no} {display_type_name}**")
-        
+
         if item_type in ["句子", "段落"]:
             if st.button(f"🔊 朗讀完整【第 {item_no} {display_type_name}】", type="primary"):
                 st.session_state.play_full_sentence = True
                 st.rerun()
-                
+
         st.warning("🔒 已隱藏默書文字，請仔細聆聽發音並默寫。")
     else:
         st.subheader(f"📌 當前默書內容（第 {item_no} {display_type_name}）：")
@@ -406,14 +502,14 @@ if st.session_state.flattened_items:
             if st.button(f"🔊 朗讀完整【第 {item_no} {display_type_name}】", type="primary"):
                 st.session_state.play_full_sentence = True
                 st.rerun()
-            
+
             st.write("👇 **點擊分段朗讀：**")
             sibling_indices = current_item["sibling_flat_indices"]
             cols = st.columns(min(len(sibling_indices), 5))
             for idx, flat_i in enumerate(sibling_indices):
                 s_item = st.session_state.flattened_items[flat_i]
                 col_target = cols[idx % len(cols)]
-                
+
                 is_selected = (flat_i == st.session_state.current_index and not st.session_state.play_full_sentence)
                 btn_label = f"🔊 {s_item['spoken']}" if is_selected else f"▶ {s_item['spoken']}"
                 if col_target.button(btn_label, key=f"chunk_btn_{flat_i}"):
@@ -423,14 +519,14 @@ if st.session_state.flattened_items:
 
     st.session_state.play_full_sentence = False
 
-    # 🎯 重複發音按鈕控制列
+    # 重複發音按鈕控制列
     ctrl_col1, ctrl_col2 = st.columns([1, 4])
     with ctrl_col1:
         if st.button("🔄 重複發音", type="secondary", use_container_width=True):
             st.session_state.repeat_trigger += 1
             st.rerun()
 
-    # 🎯 微軟 Edge TTS 語音生成與播放 (預設英式口音)
+    # 微軟 Edge TTS 語音生成與播放
     if is_eng:
         voice_map = {
             "英式口音 (UK)": "en-GB-SoniaNeural",
@@ -488,10 +584,10 @@ if st.session_state.flattened_items:
                 prefix = "👉" if is_current else "📄"
                 disp_type = eng_type_map.get(item['type'], item['type']) if is_eng else item['type']
                 btn_label = f"{prefix} {disp_type} {item['item_no']}. {item['full']}"
-                
+
                 if col_target.button(btn_label, key=f"unique_btn_{idx}"):
                     st.session_state.current_index = item["start_flat_idx"]
                     st.session_state.play_full_sentence = False
                     st.rerun()
 else:
-    st.info("👈 請在左側邊欄上傳 Word (.docx) 檔案。")
+    st.info("👈 目前未有已存檔案，請在左側邊欄上傳 Word (.docx) 檔案。")
